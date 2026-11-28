@@ -180,7 +180,7 @@ func (c *Collection) readState(src io.Reader) (map[commit.Chunk]uint64, error) {
 	}
 
 	// Read each chunk
-	return commits, r.ReadRange(func(chunk int, r *iostream.Reader) error {
+	if err := r.ReadRange(func(chunk int, r *iostream.Reader) error {
 		return c.Query(func(txn *Txn) error {
 			txn.dirty.Set(uint32(chunk))
 
@@ -204,6 +204,43 @@ func (c *Collection) readState(src io.Reader) (map[commit.Chunk]uint64, error) {
 
 			return nil
 		})
+	}); err != nil {
+		return nil, err
+	}
+
+	// Sorted indexes are transient and are not part of the snapshot. Rebuild
+	// them from the restored source columns.
+	if err := c.rebuildSortIndexes(); err != nil {
+		return nil, err
+	}
+
+	return commits, nil
+}
+
+// rebuildSortIndexes rebuilds all sorted indexes from their source columns.
+func (c *Collection) rebuildSortIndexes() error {
+	chunks := c.chunks()
+	return c.cols.RangeUntil(func(index *column) error {
+		sorted, ok := index.Column.(*columnSortIndex)
+		if !ok {
+			return nil
+		}
+
+		source, ok := c.cols.Load(sorted.Column())
+		if !ok {
+			return nil
+		}
+
+		sorted.reset()
+		buffer := commit.NewBuffer(c.Count())
+		reader := commit.NewReader()
+		for chunk := commit.Chunk(0); int(chunk) < chunks; chunk++ {
+			if source.Snapshot(chunk, buffer) {
+				reader.Seek(buffer)
+				sorted.Apply(chunk, reader)
+			}
+		}
+		return nil
 	})
 }
 

@@ -181,7 +181,10 @@ type columnSortIndex struct {
 // newSortIndex creates a new bitmap index column.
 func newSortIndex(indexName, columnName string) *column {
 	byKeys := func(a, b sortIndexItem) bool {
-		return a.Key < b.Key
+		if a.Key != b.Key {
+			return a.Key < b.Key
+		}
+		return a.Value < b.Value
 	}
 	return columnFor(indexName, &columnSortIndex{
 		btree:   btree.NewBTreeG(byKeys),
@@ -222,14 +225,24 @@ func (c *columnSortIndex) Apply(chunk commit.Chunk, r *commit.Reader) {
 				Value: r.Index(),
 			})
 		case commit.Delete:
-			delKey, _ := c.backMap[r.Index()]
-			c.btree.Delete(sortIndexItem{
-				Key:   delKey,
-				Value: r.Index(),
-			})
+			if delKey, exists := c.backMap[r.Index()]; exists {
+				c.btree.Delete(sortIndexItem{
+					Key:   delKey,
+					Value: r.Index(),
+				})
+				delete(c.backMap, r.Index())
+			}
 		}
 		c.backLock.Unlock()
 	}
+}
+
+// reset clears the sorted index so it can be rebuilt from its source column.
+func (c *columnSortIndex) reset() {
+	c.backLock.Lock()
+	c.btree.Clear()
+	c.backMap = make(map[uint32]string)
+	c.backLock.Unlock()
 }
 
 // Value retrieves a value at a specified index.

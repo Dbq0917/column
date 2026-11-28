@@ -158,7 +158,7 @@ func columnFor(name string, v Column) *column {
 
 // IsIndex returns whether the column is an index
 func (c *column) IsIndex() bool {
-	_, ok := c.Column.(*columnIndex)
+	_, ok := c.Column.(computed)
 	return ok
 }
 
