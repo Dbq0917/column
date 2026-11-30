@@ -227,6 +227,7 @@ func (c *columnSortIndex) Apply(chunk commit.Chunk, r *commit.Reader) {
 				Key:   delKey,
 				Value: r.Index(),
 			})
+			delete(c.backMap, r.Index())
 		}
 		c.backLock.Unlock()
 	}

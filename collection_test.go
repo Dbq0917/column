@@ -798,6 +798,136 @@ func TestFindFreeIndex(t *testing.T) {
 	}
 }
 
+func TestRepeatedInsertDeleteReclaims(t *testing.T) {
+	const (
+		batch  = 1024
+		cycles = 8
+	)
+
+	col := NewCollection(Options{Capacity: batch})
+	defer col.Close()
+	assert.NoError(t, col.CreateColumn("url", ForString()))
+	assert.NoError(t, col.CreateColumn("host", ForEnum()))
+	assert.NoError(t, col.CreateSortIndex("url_sorted", "url"))
+
+	hostColumn, ok := col.cols.Load("host")
+	assert.True(t, ok)
+	hosts := hostColumn.Column.(*columnEnum)
+
+	urlColumn, ok := col.cols.Load("url")
+	assert.True(t, ok)
+	urls := urlColumn.Column.(*columnString)
+
+	sortColumn, ok := col.cols.Load("url_sorted")
+	assert.True(t, ok)
+	sorted := sortColumn.Column.(*columnSortIndex)
+
+	var previous []uint32
+	for cycle := 0; cycle < cycles; cycle++ {
+		current := make([]uint32, 0, batch)
+		for i := 0; i < batch; i++ {
+			idx, err := col.Insert(func(r Row) error {
+				r.SetString("url", fmt.Sprintf("https://example.com/%d/%d", cycle, i))
+				r.SetEnum("host", fmt.Sprintf("host-%d-%d", cycle, i))
+				return nil
+			})
+			assert.NoError(t, err)
+			current = append(current, idx)
+		}
+
+		for _, idx := range previous {
+			assert.True(t, col.DeleteAt(idx))
+		}
+
+		// Only the current batch is referenced. The enum pool may briefly hold
+		// both batches before the reclaimed entries are compacted, but it must
+		// not grow with the total number of inserted URLs.
+		assert.LessOrEqual(t, len(hosts.data), 2*batch)
+		assert.Len(t, sorted.backMap, batch)
+		for i, idx := range current {
+			assert.NoError(t, col.QueryAt(idx, func(r Row) error {
+				url, ok := r.String("url")
+				assert.True(t, ok)
+				assert.Equal(t, fmt.Sprintf("https://example.com/%d/%d", cycle, i), url)
+
+				host, ok := r.Enum("host")
+				assert.True(t, ok)
+				assert.Equal(t, fmt.Sprintf("host-%d-%d", cycle, i), host)
+				return nil
+			}))
+		}
+
+		previous = current
+	}
+
+	for _, idx := range previous {
+		assert.True(t, col.DeleteAt(idx))
+	}
+	assert.Zero(t, len(hosts.data))
+	assert.Zero(t, len(hosts.refs))
+	assert.Empty(t, sorted.backMap)
+	for i := 0; i < batch; i++ {
+		assert.Empty(t, urls.chunks[0].data[i])
+	}
+}
+
+func TestEnumKeepsSharedValues(t *testing.T) {
+	col := NewCollection()
+	defer col.Close()
+	assert.NoError(t, col.CreateColumn("host", ForEnum()))
+
+	hostColumn, ok := col.cols.Load("host")
+	assert.True(t, ok)
+	hosts := hostColumn.Column.(*columnEnum)
+
+	const rows = 128
+	indexes := make([]uint32, 0, rows)
+	for i := 0; i < rows; i++ {
+		idx, err := col.Insert(func(r Row) error {
+			r.SetEnum("host", "https://example.com")
+			return nil
+		})
+		assert.NoError(t, err)
+		indexes = append(indexes, idx)
+	}
+
+	// All rows point to a single pooled value.
+	assert.Len(t, hosts.data, 1)
+	assert.Equal(t, uint32(rows), hosts.refs[0])
+
+	for _, idx := range indexes[:rows-1] {
+		assert.True(t, col.DeleteAt(idx))
+	}
+
+	assert.Len(t, hosts.data, 1)
+	assert.Equal(t, uint32(1), hosts.refs[0])
+	assert.NoError(t, col.QueryAt(indexes[rows-1], func(r Row) error {
+		host, ok := r.Enum("host")
+		assert.True(t, ok)
+		assert.Equal(t, "https://example.com", host)
+		return nil
+	}))
+
+	// Updating the last row releases the old value while keeping the new one.
+	assert.NoError(t, col.QueryAt(indexes[rows-1], func(r Row) error {
+		r.SetEnum("host", "https://updated.example.com")
+		return nil
+	}))
+	assert.Len(t, hosts.data, 2)
+	assert.Zero(t, hosts.refs[0])
+	assert.Empty(t, hosts.data[0])
+	assert.NoError(t, col.QueryAt(indexes[rows-1], func(r Row) error {
+		host, ok := r.Enum("host")
+		assert.True(t, ok)
+		assert.Equal(t, "https://updated.example.com", host)
+		return nil
+	}))
+
+	assert.True(t, col.DeleteAt(indexes[rows-1]))
+	assert.Empty(t, hosts.data)
+	assert.Empty(t, hosts.refs)
+}
+
 func TestReplica(t *testing.T) {
 	w := make(commit.Channel, 1024)
 	source := NewCollection(Options{
