@@ -801,6 +801,96 @@ func TestRollbackInsert(t *testing.T) {
 	assert.Equal(t, 1, col.Count())
 }
 
+func TestRollbackTransactionFreesAllocations(t *testing.T) {
+	col := NewCollection()
+	assert.NoError(t, col.CreateColumn("name", ForString()))
+
+	// Insert one row which should survive the rollback
+	idx, err := col.Insert(func(r Row) error {
+		r.SetString("name", "kept")
+		return nil
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, uint32(0), idx)
+
+	// Insert ten rows and roll the entire transaction back
+	err = col.Query(func(txn *Txn) error {
+		for i := 0; i < 10; i++ {
+			_, err := txn.Insert(func(r Row) error {
+				r.SetString("name", "discarded")
+				return nil
+			})
+			assert.NoError(t, err)
+		}
+		return fmt.Errorf("trigger rollback")
+	})
+	assert.Error(t, err)
+
+	// Only the committed row should remain and be visible
+	assert.Equal(t, 1, col.Count())
+	assert.NoError(t, col.Query(func(txn *Txn) error {
+		assert.Equal(t, 1, txn.Count())
+		return txn.Range(func(index uint32) {
+			assert.Equal(t, uint32(0), index)
+			name, ok := txn.String("name").Get()
+			assert.True(t, ok)
+			assert.Equal(t, "kept", name)
+		})
+	}))
+
+	// The next insert should reuse the first freed index
+	idx, err = col.Insert(func(r Row) error {
+		r.SetString("name", "reused")
+		return nil
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, uint32(1), idx)
+	assert.Equal(t, 2, col.Count())
+}
+
+func TestRollbackDoesNotRevokeConcurrentReuse(t *testing.T) {
+	col := NewCollection()
+	assert.NoError(t, col.CreateColumn("name", ForString()))
+
+	failed := make(chan uint32, 1)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+
+	// Fail an insert, but keep the transaction open before rolling it back
+	go func() {
+		done <- col.Query(func(txn *Txn) error {
+			idx, err := txn.Insert(func(r Row) error {
+				return fmt.Errorf("trigger rollback")
+			})
+			assert.Error(t, err)
+			failed <- idx
+			<-release
+			return fmt.Errorf("trigger rollback")
+		})
+	}()
+
+	idx := <-failed
+
+	// Another transaction should be able to reuse the freed index and commit it
+	reused, err := col.Insert(func(r Row) error {
+		r.SetString("name", "reused")
+		return nil
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, idx, reused)
+
+	// Rolling back the first transaction must not remove the reused index
+	close(release)
+	assert.Error(t, <-done)
+	assert.Equal(t, 1, col.Count())
+	assert.NoError(t, col.QueryAt(reused, func(r Row) error {
+		name, ok := r.String("name")
+		assert.True(t, ok)
+		assert.Equal(t, "reused", name)
+		return nil
+	}))
+}
+
 func TestUnkeyedInsert(t *testing.T) {
 	col := NewCollection()
 	assert.NoError(t, col.CreateColumn("key", ForKey()))

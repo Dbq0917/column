@@ -31,11 +31,12 @@ func newTxnPool() *txnPool {
 		txns: sync.Pool{
 			New: func() interface{} {
 				return &Txn{
-					index:   make(bitmap.Bitmap, 0, 4),
-					dirty:   make(bitmap.Bitmap, 0, 4),
-					updates: make([]*commit.Buffer, 0, 256),
-					columns: make([]columnCache, 0, 16),
-					reader:  commit.NewReader(),
+					index:     make(bitmap.Bitmap, 0, 4),
+					dirty:     make(bitmap.Bitmap, 0, 4),
+					allocated: make(bitmap.Bitmap, 0, 4),
+					updates:   make([]*commit.Buffer, 0, 256),
+					columns:   make([]columnCache, 0, 16),
+					reader:    commit.NewReader(),
 				}
 			},
 		},
@@ -78,15 +79,16 @@ func (p *txnPool) releasePage(buffer *commit.Buffer) {
 
 // Txn represents a transaction which supports filtering and projection.
 type Txn struct {
-	cursor  uint32           // The current cursor
-	setup   bool             // Whether the transaction was set up or not
-	owner   *Collection      // The target collection
-	index   bitmap.Bitmap    // The filtering index
-	dirty   bitmap.Bitmap    // The dirty chunks
-	updates []*commit.Buffer // The update buffers
-	columns []columnCache    // The column mapping
-	logger  commit.Logger    // The optional commit logger
-	reader  *commit.Reader   // The commit reader to re-use
+	cursor    uint32           // The current cursor
+	setup     bool             // Whether the transaction was set up or not
+	owner     *Collection      // The target collection
+	index     bitmap.Bitmap    // The filtering index
+	dirty     bitmap.Bitmap    // The dirty chunks
+	allocated bitmap.Bitmap    // The indexes allocated by this transaction
+	updates   []*commit.Buffer // The update buffers
+	columns   []columnCache    // The column mapping
+	logger    commit.Logger    // The optional commit logger
+	reader    *commit.Reader   // The commit reader to re-use
 }
 
 // Index returns the current index
@@ -101,6 +103,7 @@ func (txn *Txn) reset() {
 	}
 
 	txn.dirty.Clear()
+	txn.allocated.Clear()
 	txn.reader.Rewind()
 	txn.columns = txn.columns[:0]
 	txn.updates = txn.updates[:0]
@@ -366,11 +369,13 @@ func (txn *Txn) insert(fn func(Row) error, expireAt int64) (uint32, error) {
 
 	// At a new index, add the insertion marker
 	idx := txn.owner.next()
+	txn.allocated.Set(idx)
 	txn.bufferFor(rowColumn).PutOperation(commit.Insert, idx)
 
 	// If there was an error during insertion, free the index so it can be re-used
 	if err := txn.QueryAt(idx, fn); err != nil {
 		txn.owner.free(idx)
+		txn.allocated.Remove(idx)
 		return idx, err
 	}
 
@@ -499,6 +504,9 @@ func (txn *Txn) DeleteKey(key string) error {
 // a transaction in order to perform partial rollbacks.
 func (txn *Txn) rollback() {
 	txn.owner.lock.Lock()
+	txn.allocated.Range(func(idx uint32) {
+		txn.owner.fill.Remove(idx)
+	})
 	atomic.StoreUint64(&txn.owner.count, uint64(txn.owner.fill.Count()))
 	txn.owner.lock.Unlock()
 
